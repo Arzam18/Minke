@@ -1,0 +1,204 @@
+name: Build Minke Android ARM64 (NEON + DotProd, API 24)
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl binutils
+
+      - name: Locate Minke source and network
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+          MAKEFILE_PATH=$(find . -type f -iname 'makefile' -not -path './.git/*' | head -n 1)
+          if [ -z "$MAKEFILE_PATH" ]; then
+            echo "ERROR: Minke makefile was not found."
+            exit 1
+          fi
+          MAKE_DIR=$(dirname "$MAKEFILE_PATH")
+          if [ ! -f "$MAKE_DIR/config.mk" ] || [ ! -f "$MAKE_DIR/tools/preprocess_nnue.cpp" ]; then
+            echo "ERROR: Located makefile is not the Minke source root."
+            exit 1
+          fi
+
+          NET_BASE=$(sed -nE 's/^[[:space:]]*DEFAULT_EVALFILE[[:space:]]*:?=[[:space:]]*([^[:space:]#]+).*$/\1/p' "$MAKE_DIR/config.mk" | head -n 1)
+          if [ -z "$NET_BASE" ]; then
+            echo "ERROR: DEFAULT_EVALFILE could not be read from config.mk."
+            exit 1
+          fi
+
+          echo "make_dir=$MAKE_DIR" >> "$GITHUB_OUTPUT"
+          echo "net_base=$NET_BASE" >> "$GITHUB_OUTPUT"
+          echo "Minke source directory: $MAKE_DIR"
+          echo "Configured network: ${NET_BASE}.nnue"
+
+      - name: Download and validate the configured NNUE
+        working-directory: ${{ steps.locate.outputs.make_dir }}
+        env:
+          NET_BASE: ${{ steps.locate.outputs.net_base }}
+        run: |
+          set -euo pipefail
+          make evalfile
+          NET_FILE="${NET_BASE}.nnue"
+          if [ ! -s "$NET_FILE" ]; then
+            echo "ERROR: Expected network $NET_FILE is missing or empty."
+            exit 1
+          fi
+          echo "Downloaded network:"
+          ls -lh "$NET_FILE"
+          sha256sum "$NET_FILE"
+
+      - name: Preprocess NNUE on the x86_64 host
+        id: preprocess
+        working-directory: ${{ steps.locate.outputs.make_dir }}
+        env:
+          NET_BASE: ${{ steps.locate.outputs.net_base }}
+        run: |
+          set -euo pipefail
+          NET_FILE="${NET_BASE}.nnue"
+          PROCESSED_FILE="${NET_BASE}_processed_android-arm64.nnue"
+
+          # The NEON backend has PACKUS_LANE_COUNT=1, so no architecture-
+          # specific lane reordering is required in this host-side pass.
+          g++ -O3 -std=c++20 -I src \
+            -fno-tree-vectorize -Wno-psabi \
+            tools/preprocess_nnue.cpp -o preprocess_nnue-host
+          ./preprocess_nnue-host "$NET_FILE" "$PROCESSED_FILE"
+
+          if [ ! -s "$PROCESSED_FILE" ]; then
+            echo "ERROR: NNUE preprocessing did not produce $PROCESSED_FILE."
+            exit 1
+          fi
+          echo "processed_file=$PROCESSED_FILE" >> "$GITHUB_OUTPUT"
+          ls -lh "$PROCESSED_FILE"
+          sha256sum "$PROCESSED_FILE"
+
+      - name: Set up Android NDK r27c
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+          add-to-path: false
+
+      - name: Locate Android API 24 compiler
+        id: find-clang
+        env:
+          NDK_PATH: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          TOOLCHAIN_BIN="$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CXX="$TOOLCHAIN_BIN/aarch64-linux-android24-clang++"
+          if [ ! -x "$CXX" ]; then
+            echo "ERROR: Android API 24 AArch64 compiler not found: $CXX"
+            exit 1
+          fi
+          "$CXX" --version
+          echo "toolchain_bin=$TOOLCHAIN_BIN" >> "$GITHUB_OUTPUT"
+
+      - name: Build Android ARM64 NEON baseline
+        working-directory: ${{ steps.locate.outputs.make_dir }}
+        env:
+          CXX: ${{ steps.find-clang.outputs.toolchain_bin }}/aarch64-linux-android24-clang++
+          PROCESSED_FILE: ${{ steps.preprocess.outputs.processed_file }}
+        run: |
+          set -euo pipefail
+          make build \
+            CXX="$CXX" \
+            DEFAULT_TARGET=android-arm64 \
+            NNUE_FILE_PROCESSED="$PROCESSED_FILE" \
+            ARCH_FLAGS="-DUSE_NEON -DUSE_SIMD -march=armv8-a" \
+            BUILD_DIR=build/android-neon \
+            EXE=minke-android-arm64-neon \
+            LDFLAGS="-flto=auto -pthread -static-libstdc++ -pie"
+
+      - name: Build Android ARM64 DotProd
+        working-directory: ${{ steps.locate.outputs.make_dir }}
+        env:
+          CXX: ${{ steps.find-clang.outputs.toolchain_bin }}/aarch64-linux-android24-clang++
+          PROCESSED_FILE: ${{ steps.preprocess.outputs.processed_file }}
+        run: |
+          set -euo pipefail
+          make build \
+            CXX="$CXX" \
+            DEFAULT_TARGET=android-arm64 \
+            NNUE_FILE_PROCESSED="$PROCESSED_FILE" \
+            ARCH_FLAGS="-DUSE_NEON -DUSE_SIMD -march=armv8.2-a+dotprod" \
+            BUILD_DIR=build/android-dotprod \
+            EXE=minke-android-arm64-dotprod \
+            LDFLAGS="-flto=auto -pthread -static-libstdc++ -pie"
+
+      - name: Verify Android ELF files and SIMD instruction paths
+        working-directory: ${{ steps.locate.outputs.make_dir }}
+        env:
+          TOOLCHAIN_BIN: ${{ steps.find-clang.outputs.toolchain_bin }}
+        run: |
+          set -euo pipefail
+          OBJDUMP="$TOOLCHAIN_BIN/llvm-objdump"
+          for BIN in minke-android-arm64-neon minke-android-arm64-dotprod; do
+            test -s "$BIN"
+            echo "===== $BIN ====="
+            file "$BIN"
+            readelf -h "$BIN" | grep -E 'Class:|Type:|Machine:'
+            readelf -h "$BIN" | grep -q 'AArch64'
+            readelf -h "$BIN" | grep -q 'DYN (Position-Independent Executable file)'
+            if readelf -d "$BIN" | grep -E 'libc\+\+_shared\.so|libstdc\+\+\.so'; then
+              echo "ERROR: shared C++ runtime dependency detected in $BIN"
+              exit 1
+            fi
+          done
+
+          NEON_DUMP=$("$OBJDUMP" -d minke-android-arm64-neon)
+          if grep -Eiq '\bsdot\b' <<< "$NEON_DUMP"; then
+            echo "ERROR: NEON baseline unexpectedly contains SDOT instructions."
+            exit 1
+          fi
+
+          DOTPROD_DUMP=$("$OBJDUMP" -d minke-android-arm64-dotprod)
+          if ! grep -Eiq '\bsdot\b' <<< "$DOTPROD_DUMP"; then
+            echo "ERROR: DotProd binary does not contain an SDOT instruction."
+            exit 1
+          fi
+          echo "Verified: NEON baseline is free of SDOT; DotProd binary contains SDOT."
+
+      - name: Upload ARM64 NEON artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: minke-android-arm64-neon
+          path: ${{ steps.locate.outputs.make_dir }}/minke-android-arm64-neon
+          if-no-files-found: error
+
+      - name: Upload ARM64 DotProd artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: minke-android-arm64-dotprod
+          path: ${{ steps.locate.outputs.make_dir }}/minke-android-arm64-dotprod
+          if-no-files-found: error
+
+      - name: Publish Android prerelease
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-build-${{ github.run_number }}
+          name: Minke Android build ${{ github.run_number }}
+          prerelease: true
+          files: |
+            ${{ steps.locate.outputs.make_dir }}/minke-android-arm64-neon
+            ${{ steps.locate.outputs.make_dir }}/minke-android-arm64-dotprod
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
