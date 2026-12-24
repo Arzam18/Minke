@@ -134,11 +134,18 @@ all: $(DEFAULT_TARGET)
 
 PREPROCESS_DEFINES = $(filter -DUSE_%,$(ARCH_FLAGS))
 
+# Reuse a freshly generated processed network when supplied by a host-side
+# preprocessing pass. This is required for cross-compilation: an Android
+# preprocessor executable cannot be run on the x86_64 GitHub Actions host.
 evalfile_processed: evalfile
-	@echo "Compiling nnue pre-processor program"
-	$(CXX) $(CXXFLAGS) $(PREPROCESS_DEFINES) -fno-tree-vectorize -Wno-psabi $(LDFLAGS) $(PREPROCESSOR_SRC) -o preprocess_nnue
-	@echo "Pre-processing $(NNUE_FILE_PREPROCESS)"
-	./preprocess_nnue $(NNUE_FILE_PREPROCESS) $(NNUE_FILE_PROCESSED)
+	@if [ -s "$(NNUE_FILE_PROCESSED)" ] && [ ! "$(NNUE_FILE_PREPROCESS)" -nt "$(NNUE_FILE_PROCESSED)" ]; then \
+		echo "Using existing processed network: $(NNUE_FILE_PROCESSED)"; \
+	else \
+		echo "Compiling nnue pre-processor program"; \
+		$(CXX) $(CXXFLAGS) $(PREPROCESS_DEFINES) -fno-tree-vectorize -Wno-psabi $(LDFLAGS) $(PREPROCESSOR_SRC) -o preprocess_nnue; \
+		echo "Pre-processing $(NNUE_FILE_PREPROCESS)"; \
+		./preprocess_nnue $(NNUE_FILE_PREPROCESS) $(NNUE_FILE_PROCESSED); \
+	fi
 
 evalfile:
 	@if [ ! -f $(NNUE_FILE_PREPROCESS) ]; then \
